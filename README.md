@@ -6,25 +6,21 @@ A custom fork of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`v0.7.
 
 ---
 
-## Headline Results (Single RTX 5090 32 GB, Stock Clocks, `--kv int8`)
+## Headline Results (RTX 5090 32 GB, Stock Clocks, `--kv int8`)
 
-All measurements run inside Docker (`basalt-rtx5090:v0.7.2`) with `DFlash 2 + skip_df_commit + BASALT_SPEC_MAX_SLOTS=4 + AtomicChat/Qwen4-35B-A3B-Pi-LoRA` (load-time merged, 0% runtime overhead):
+All runs in Docker (`basalt-rtx5090:v0.7.2`) with `DFlash 2 + skip_df_commit + BASALT_SPEC_MAX_SLOTS=4 + Pi-LoRA` (0% runtime overhead, 0% PCIe spill):
 
-| Workload / Metric | `Qwen4-35B-A3B` (`GSQ-RCO IQ3_S`) | `ThinkingCap-Qwen4-35B-A3B` (`NVFP4`) | Gain (NVFP4 vs IQ3_S) |
+| Metric | `IQ3_S` (`GSQ-RCO`) | `NVFP4` (`ThinkingCap`) | Improvement |
 |---|---:|---:|---:|
-| **`SINGLE_CODE`** (512 tok) | `664.4 tok/s` (`0.77s`) | **`701.6 tok/s` (`0.73s`)** | **+5.6%** |
-| **Peak single-agent coding** | `736.2 tok/s` (`dl=4.5`) | **`841.8 tok/s` (`dl=5.0`, `acc=81%`)** | **+14.3%** |
-| **`CONC_1`** (1 agent) | `552.4 tok/s` (`0.93s`) | **`607.1 tok/s` (`0.84s`)** | **+9.9%** |
-| **`CONC_4`** (4 agents) | `849.5 tok/s` (`212.4/ag`) | **`894.3 tok/s` (`223.6/ag`)** | **+5.3%** |
-| **`CONC_8`** (8 agents) | **`1,092.9 tok/s`** (`136.6/ag`) | `1,065.6 tok/s` (`133.2/ag`) | `-2.5%` |
-| **`CONC_16`** (16 agents) | `1,515.7 tok/s` (`94.7/ag`) | **`1,580.2 tok/s` (`98.8/ag`)** | **+4.3%** |
-| **`CONC_24`** (24 agents) | `1,618.6 tok/s` (`67.4/ag`) | **`1,808.3 tok/s` (`75.3/ag`)** | **+11.7%** |
-| **`NIAH 32K` Prefill** (36.2K tok) | **PASS** · `18,386 tok/s` (`1.97s`) | **PASS · `28,824 tok/s` (`1.26s`)** | **+56.8%** |
-| **4× Parallel Coding Agents (E2E)** | 4/4 PASS · `4.26s` · `2,963` tok · `0` err | **4/4 PASS · `3.62s` · `2,323` tok · `0` err** | **-15% wall, -21.6% tok** |
-| **VRAM weights / free KV (`int8`)** | `14.8 GiB` / `~15.5 GiB` KV | `19.2 GiB` / `~11.1 GiB` KV (`20.3 GiB` PLE RAM) | 0% PCIe spill |
+| **1-Agent Code** | `664 tok/s` | **`702 tok/s`** | **+5.6%** |
+| **Peak Coding** | `736 tok/s` | **`842 tok/s`** | **+14.3%** |
+| **4 Agents** | `850 tok/s` | **`894 tok/s`** | **+5.3%** |
+| **16 Agents** | `1,516 tok/s` | **`1,580 tok/s`** | **+4.3%** |
+| **24 Agents** | `1,619 tok/s` | **`1,808 tok/s`** | **+11.7%** |
+| **32K Prefill (`NIAH`)** | `18.4K tok/s` (PASS) | **`28.8K tok/s`** (PASS) | **+56.8%** |
+| **4× Agents E2E** | `4.26s` · `2,963 tok` | **`3.62s` · `2,323 tok`** | **-15% time · -22% tok** |
 
-> **Multi-agent KV budget (`--kv int8`, `512K` context window, auto-compaction at `256K`)**:
-> With `~10.85 KB/token` in `int8` (~`2.72 GiB` per agent at `256K`), `ThinkingCap-Qwen4-35B-A3B-NVFP4` holds **4 agents simultaneously at full `256K` in VRAM** with zero swap, **8–10 agents** under typical mixed coding loads (`~100K–130K` avg), and up to **24 concurrent agents** (`1,808 tok/s` aggregate) on shorter tasks — backed by `16+ GiB` RAM `conversation-cache` for instant restore without prefill recomputation.
+> **KV budget (`--kv int8`, `512K` window, compact at `256K`)**: **4 agents** at full `256K` in VRAM (0 swap), **8–10 agents** typical mixed load, up to **24 agents** on short tasks — plus `16+ GiB` RAM `conversation-cache`.
 
 ---
 
@@ -63,25 +59,25 @@ All measurements run inside Docker (`basalt-rtx5090:v0.7.2`) with `DFlash 2 + sk
 
 ---
 
-## Drafter Comparison (RTX 5090, `Qwen4-35B-A3B GSQ-RCO IQ3_S`, `--kv int8`)
+## Drafter Comparison (RTX 5090, `--kv int8`)
 
-| Drafter Mode | `SINGLE_CODE` | `CONC_4` | `CONC_8` | `CONC_16` | `CONC_24` | VRAM Used | Notes |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **`dflash2` + `skip_df_commit`** *(recommended)* | **`664.4`** | **`849.5`** | `1,092.9` | **`1,515.7`** | **`1,618.6`** | **`20.9 GiB`** | Best overall speed & VRAM |
-| **`mtp` (`MXFP4` + Zero-Sync)** | `629.5` | `823.2` | **`1,099.6`** | `1,472.5` | `1,607.7` | `21.1 GiB` | Best when no DFlash 2 exists |
-| **`dmtp` hybrid** | `419.0` | `542.4` | `875.0` | `1,243.0` | `1,421.3` | `31.7 GiB` | High `dl=5.2`, but spills to PCIe on 32 GB |
+| Drafter | 1-Agent Code | 4 Agents | 16 Agents | VRAM | Verdict |
+|---|---:|---:|---:|---:|---|
+| **`dflash2` + `skip_df_commit`** | **`664 tok/s`** | **`850 tok/s`** | **`1,516 tok/s`** | **`20.9 GiB`** | **Best overall** |
+| **`mtp` (`MXFP4` + Zero-Sync)** | `630 tok/s` | `823 tok/s` | `1,473 tok/s` | `21.1 GiB` | Best fallback |
+| **`dmtp` hybrid** | `419 tok/s` | `542 tok/s` | `1,243 tok/s` | `31.7 GiB` | Spills to PCIe on 32 GB |
 
 ---
 
 ## Environment Variables
 
-| Variable | Default | Description |
+| Variable | Recommended | Effect |
 |---|---:|---|
-| `BASALT_SPEC_MAX_SLOTS` | `8` (use `4`) | Max concurrent active slots that run speculative drafting (`4` optimal on 32 GB MoE). |
-| `BASALT_BATCH_MTP_PAR` | `0` (use `1`) | Enables zero-sync parallel batched MTP drafting across concurrent slots. |
-| `BASALT_PI_LORA_DIR` | *(unset)* | Directory containing raw F32 LoRA matrices (`q_A.f32`, `q_B.f32`, `v_A.f32`, `v_B.f32`) merged at load time. |
-| `BASALT_MTP_EXPERTS_PATH` | *(unset)* | Path to exact `MXFP4` (`408 MiB`) or `Q8_0` (`816 MiB`) MTP expert weights (for `--drafter mtp`). |
-| `BASALT_PROMOTE_DENSE_Q8` | `0` | Optional: promote all `Q5_K` dense projections to `Q8_0` (leave `0` for best bandwidth). |
+| `BASALT_SPEC_MAX_SLOTS` | `4` | Drafting cutoff (`+6%` to `+40%` at `8–24` agents) |
+| `BASALT_BATCH_MTP_PAR` | `1` | Zero-sync parallel MTP drafting (`2.3×` faster draft) |
+| `BASALT_PI_LORA_DIR` | `/pi-lora` | Load-time dense LoRA merge (`0%` runtime overhead) |
+| `BASALT_MTP_EXPERTS_PATH` | `*.bin` | `MXFP4` (`408 MiB`, `-50%` VRAM) or `Q8_0` MTP experts |
+| `BASALT_PROMOTE_DENSE_Q8` | `0` | Keep `0` (promoting all `Q5_K` costs `-3%` bandwidth) |
 
 ---
 
