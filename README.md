@@ -6,17 +6,29 @@ A custom fork of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`v0.7.
 
 ## Headline Results (RTX 5090 32 GB, Stock Clocks, `--kv int8`)
 
-All runs in Docker (`basalt-rtx5090:v0.7.2`) with `DFlash 2 + skip_df_commit + BASALT_SPEC_MAX_SLOTS=4 + Pi-LoRA` (0% runtime overhead, 0% PCIe spill):
+All runs in Docker (`basalt-rtx5090:v0.7.2`, 0% PCIe spill, 0% LoRA runtime overhead).
 
-| Metric | `IQ3_S` (`GSQ-RCO`) | `NVFP4` (`ThinkingCap`) | Improvement |
+### Engine: Upstream vs RTX 5090 Fork
+
+| Metric | Upstream `v0.7.2` / `Strata` | **This Fork (`RTX 5090`)** | Gain |
 |---|---:|---:|---:|
-| **1-Agent Code** | `664 tok/s` | **`702 tok/s`** | **+5.6%** |
-| **Peak Coding** | `736 tok/s` | **`842 tok/s`** | **+14.3%** |
-| **4 Agents** | `850 tok/s` | **`894 tok/s`** | **+5.3%** |
-| **16 Agents** | `1,516 tok/s` | **`1,580 tok/s`** | **+4.3%** |
-| **24 Agents** | `1,619 tok/s` | **`1,808 tok/s`** | **+11.7%** |
-| **32K Prefill (`NIAH`)** | `18.4K tok/s` (PASS) | **`28.8K tok/s`** (PASS) | **+56.8%** |
-| **4× Agents E2E** | `4.26s` · `2,963 tok` | **`3.62s` · `2,323 tok`** | **-15% time · -22% tok** |
+| **Context / agent (`--kv int8`)** | `24K` (`Strata` static KV) | **`512K–1M`** (elastic KV) | **21×–42×** |
+| **32K Prefill (`NIAH`)** | `11.8K tok/s` (`Strata`) | **`28.8K tok/s`** (`NVFP4`) | **+144%** |
+| **MTP Draft Latency (4 agents)** | `8.83 ms` (serial) | **`3.82 ms`** (zero-sync par) | **2.3× faster** |
+| **16 Agents (`IQ3_S`)** | `~950 tok/s` (upstream `v0.7.2`) | **`1,516 tok/s`** | **+60%** |
+| **24 Agents (`IQ3_S` → `NVFP4`)** | `~1,020 tok/s` (upstream `v0.7.2`) | **`1,619` → `1,808 tok/s`** | **+59% / +77%** |
+| **MTP Drafter VRAM** | `816 MiB` (`Q8_0`) | **`408 MiB`** (`MXFP4`) | **-50% VRAM** |
+
+### Model: Original `Qwen4-35B-A3B` vs `ThinkingCap NVFP4` (Both on This Fork)
+
+| Metric | `Qwen4-35B-A3B` (`IQ3_S`, base) | `Qwen4-35B-A3B` (`IQ3_S` + `DFlash2` + `Pi-LoRA`) | **`ThinkingCap NVFP4` + `DFlash2` + `Pi-LoRA`** | Gain vs Base |
+|---|---:|---:|---:|---:|
+| **1-Agent Code** | `575 tok/s` | `664 tok/s` | **`702 tok/s`** *(peak `842`)* | **+22.1%** |
+| **4 Agents** | `791 tok/s` | `850 tok/s` | **`894 tok/s`** | **+13.0%** |
+| **16 Agents** | `1,472 tok/s` | `1,516 tok/s` | **`1,580 tok/s`** | **+7.3%** |
+| **24 Agents** | `1,580 tok/s` | `1,619 tok/s` | **`1,808 tok/s`** | **+14.4%** |
+| **32K Prefill (`NIAH`)** | `18.3K tok/s` | `18.4K tok/s` | **`28.8K tok/s`** | **+57.4%** |
+| **4× Agents E2E** | `4.24s` · `2,541 tok` | `4.26s` · `2,963 tok` | **`3.62s` · `2,323 tok`** | **-15% time · -9% tok** |
 
 > **KV budget (`--kv int8`, `512K` window, compact at `256K`)**: **4 agents** at full `256K` in VRAM (0 swap), **8–10 agents** typical mixed load, up to **24 agents** on short tasks — plus `16+ GiB` RAM `conversation-cache`.
 
