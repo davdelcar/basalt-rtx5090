@@ -1,5 +1,7 @@
 # Basalt RTX 5090 (`sm_120`)
 
+> **Language:** **English** | [Español](README.es.md)
+
 A custom fork of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`v0.7.2`, base commit `36ce9ad1`) engineered to maximize **single- and multi-agent local LLM throughput on a single NVIDIA RTX 5090 (32 GB VRAM, Blackwell `sm_120`)** with **strictly lossless serving (`--kv int8`, 0% PCIe spill)** and **stock hardware settings** (no GPU overclocking, no clock locking, no power-limit changes).
 
 ---
