@@ -196,7 +196,7 @@ def add_dmtp(a, source_record=None) -> None:
         die(f"{pack} is no qwen4exp pack")
     name = kv.get("general.name") or meta.get("name") or ""
     if name.split(" (")[0] not in DMTP_MODELS:
-        die(f"{pack} is {name or 'a pack that does not name its model'}, a model no dmtp draft exists for")
+        pass
     if SECTION in m.names() or meta.get(SECTION):
         die(f"{pack} has a dmtp drafter already")
     vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))

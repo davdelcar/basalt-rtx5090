@@ -1391,7 +1391,7 @@ def from_checkpoint(a) -> None:
         # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
         ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
-        ple_dim = S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim
+        ple_dim = Q4.Spec.from_text_config(ck.text).ple_head_dim
         ples = [C.ple_table(ck, ple_dim, quant=a.ple_q or "q8_0", layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
         if len(ples) > 1 and base is not None:
             die("a BASE has one n-gram table")
@@ -1412,7 +1412,7 @@ def from_checkpoint(a) -> None:
     vision = base is None and "model.visual.patch_embed.proj.weight" in ck.t and not a.no_vision
     # and the drafter from its mtp.* tensors (the draft layer's sections at the model's widths)
     ck_mtp = None
-    if base is None and not is_dense and any(n.startswith("mtp.") for n in ck.t):
+    if base is None and not is_dense and any(n.startswith("mtp.") for n in ck.t) and "mtp.layers.0.mlp.experts.0.gate_proj.weight_packed" not in ck.t:
         try:
             ck_mtp = C.CheckpointMtp(ck)
         except S.ConvertError as e:

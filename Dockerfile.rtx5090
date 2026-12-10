@@ -1,0 +1,40 @@
+# Multi-stage CUDA 13.0.2 build & runtime for NVIDIA RTX 5090 (Blackwell sm_120)
+FROM nvidia/cuda:13.0.2-devel-ubuntu24.04 AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake ninja-build git build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . /src
+
+RUN cmake -S /src -B /src/build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_ARCHITECTURES=120 \
+    -DBASALT_MODELS=qwen4exp \
+    && cmake --build /src/build --target basalt -j "$(nproc)"
+
+FROM nvidia/cuda:13.0.2-devel-ubuntu24.04
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /app/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages -r /app/requirements.txt
+
+COPY --from=builder /src/bin/basalt /app/bin/basalt
+COPY serve /app/serve
+COPY tools /app/tools
+COPY data /app/data
+
+ENV PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    BASALT_BATCH_MTP_PAR=1 \
+    BASALT_SPEC_MAX_SLOTS=4
+
+EXPOSE 8098
+
+ENTRYPOINT ["python3", "-m", "serve.server", "--engine-bin", "/app/bin/basalt", "--config", "/app/config.json"]

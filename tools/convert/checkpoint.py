@@ -249,7 +249,9 @@ def _expert_job(args):
                 tail.append(s2)
                 parts.append(nvfp4_rows(w, sc))
                 continue
-            (wp, wo, wshape), sent, (tp, to) = ent
+            (wp, wo, wshape), sent, tent = ent
+            tp, to = tent[0], tent[1]
+            t_inv = len(tent) > 2 and tent[2]
             w = np.fromfile(wp, dtype=np.uint8, count=wshape[0] * wshape[1], offset=wo).reshape(wshape)
             try:
                 sc = _scales(sent)
@@ -257,7 +259,8 @@ def _expert_job(args):
                 return f"{err} (the matrix at {wp.name}+{wo})"
             if (sc & 0x80).any() or (sc == 0x7F).any():
                 return f"a UE4M3 scale with the sign bit set or NaN at {wp.name}+{wo}"
-            tail.append(np.fromfile(tp, dtype="<f4", count=1, offset=to)[0])
+            s2v = np.fromfile(tp, dtype="<f4", count=1, offset=to)[0]
+            tail.append(np.float32(1.0 / float(s2v)) if t_inv else s2v)
             parts.append(nvfp4_rows(w, sc))
         t = np.array(tail + [0.0], dtype="<f4")
         if not (np.isfinite(t).all() and (t[:3] > 0).all()):
@@ -332,7 +335,8 @@ class CheckpointExperts:
         shapes = {"gate_proj": (ff, h), "up_proj": (ff, h), "down_proj": (h, ff)}
         self.blob = 2 * ff * S.nvfp4_row_bytes(h) + h * S.nvfp4_row_bytes(ff) + S.NVFP4_TAIL
         self.gu_type = self.d_type = NVFP4
-        known = {f"{r}.{k}" for r in self.ROLES for k in ("weight", "weight_scale", "weight_scale_2", "input_scale",
+        known = {f"{r}.{k}" for r in self.ROLES for k in ("weight", "weight_packed", "weight_scale", "weight_scale_2",
+                                                          "weight_global_scale", "input_scale", "input_global_scale",
                                                           "weight_scale" + CSF_FIXED, "weight_scale" + CSF_EXC,
                                                           "weight_scale_inv")}
         for k in ck.t:
@@ -354,11 +358,18 @@ class CheckpointExperts:
                         continue
                     p = f"model.language_model.layers.{l}.mlp.experts.{e}.{r}."
                     rows, cols = shapes[r]
-                    ck.need(p + "weight", "U8", (rows, cols // 2))
-                    sc = self._scales_at(p + "weight_scale", rows, cols)
-                    ck.need(p + "weight_scale_2", "F32", ())
-                    w, t = ck.t[p + "weight"], ck.t[p + "weight_scale_2"]
-                    ex.append(((w[0], w[1], w[3]), sc, (t[0], t[1])))
+                    if p + "weight_packed" in ck.t:
+                        ck.need(p + "weight_packed", "U8", (rows, cols // 2))
+                        sc = self._scales_at(p + "weight_scale", rows, cols)
+                        ck.need(p + "weight_global_scale", "F32", (1,))
+                        w, t = ck.t[p + "weight_packed"], ck.t[p + "weight_global_scale"]
+                        ex.append(((w[0], w[1], w[3]), sc, (t[0], t[1], True)))
+                    else:
+                        ck.need(p + "weight", "U8", (rows, cols // 2))
+                        sc = self._scales_at(p + "weight_scale", rows, cols)
+                        ck.need(p + "weight_scale_2", "F32", ())
+                        w, t = ck.t[p + "weight"], ck.t[p + "weight_scale_2"]
+                        ex.append(((w[0], w[1], w[3]), sc, (t[0], t[1], False)))
                 layer.append(ex)
             self.entries.append(layer)
         self.layout = [(l, self.gu_type, self.d_type, l * self.blob * self.n_expert, self.blob)

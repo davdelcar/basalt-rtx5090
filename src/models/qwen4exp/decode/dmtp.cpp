@@ -139,7 +139,7 @@ float bf16_to_f32(uint16_t h) {
 }
 
 // The models a published DMTP draft exists for; a pack of any other model does not take one.
-const char* const draft_models[] = {"Qwen4-35B-A3B"};
+const char* const draft_models[] = {"Qwen4-35B-A3B", "Qwen4 35B A3B GSQ-RCO"};
 
 // The pack's model, read from the GGUF metadata's general.name; a trailing parenthesized part (the
 // projector's tag) is not the model's name, and an unnamed pack reads as empty.

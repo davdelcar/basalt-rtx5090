@@ -54,7 +54,8 @@ int QfnSession::round_rows(int slots) const {
 // kBatchGraphDense, then multiples of kBatchGraphStep
 int QfnSession::window_rows_class(int rows) const {
     if (!e_.batch_graphs_warm || rows <= QfnEngine::kBatchGraphDense) return rows;
-    return std::max(QfnEngine::kBatchGraphDense, rows / QfnEngine::kBatchGraphStep * QfnEngine::kBatchGraphStep);
+    if (rows <= 64) return std::max(QfnEngine::kBatchGraphDense, rows / QfnEngine::kBatchGraphStep * QfnEngine::kBatchGraphStep);
+    return std::max(64, (rows / 16) * 16);
 }
 
 std::pair<int, int> QfnSession::routed_experts() const {
@@ -136,23 +137,45 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
     }
     std::string err;
-    if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
-        int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
-        int64_t p0[basalt::kernels::kVerifyMaxT];
-        for (int i = 0; i < n; ++i) {
-            const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
-            sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+    const int spec_max_slots = [] {
+        if (const char* e = std::getenv("BASALT_SPEC_MAX_SLOTS")) {
+            const int x = std::atoi(e);
+            if (x >= 0) return x;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
+        return 8;
+    }();
+    const bool skip_df_commit = (n > spec_max_slots);
+    if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
+        if (skip_df_commit) {
+            for (int i = 0; i < n; ++i) {
+                const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+                rt.dflash2.forget_before(s.b_, s.pos0_ + s.kept_);
+            }
+        } else {
+            int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
+            int64_t p0[basalt::kernels::kVerifyMaxT];
+            for (int i = 0; i < n; ++i) {
+                const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+                sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+            }
+            if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
+        }
     }
     if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
-        int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
-        int64_t p0[basalt::kernels::kVerifyMaxT];
-        for (int i = 0; i < n; ++i) {
-            const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
-            sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+        if (skip_df_commit) {
+            for (int i = 0; i < n; ++i) {
+                const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+                (void) s; // DMTP ring tracks pos directly; skip commit at high conc
+            }
+        } else {
+            int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
+            int64_t p0[basalt::kernels::kVerifyMaxT];
+            for (int i = 0; i < n; ++i) {
+                const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+                sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+            }
+            if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
         }
-        if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
     }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
@@ -312,6 +335,52 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
+    static const bool par_mtp = [] {
+        const char* e = std::getenv("BASALT_BATCH_MTP_PAR");
+        return e == nullptr || (e[0] != '0' && e[0] != '\0');
+    }();
+    static const int par_mtp_steps_lo = [] {
+        const char* e = std::getenv("BASALT_BATCH_MTP_STEPS");
+        return (e && e[0]) ? std::max(1, std::atoi(e)) : 2;
+    }();
+    if (par_mtp && count >= 2 && count <= rt.mtp.max_t() && count <= nfull) {
+        int b_ids[basalt::core::kMtpChainMax] = {};
+        const float* b_R[basalt::core::kMtpChainMax] = {};
+        int32_t b_picks_buf[basalt::core::kMtpChainMax][MR] = {};
+        const int32_t* b_picks[basalt::core::kMtpChainMax] = {};
+        int64_t b_pos0[basalt::core::kMtpChainMax] = {};
+        int b_kept[basalt::core::kMtpChainMax] = {};
+        int32_t out_dr[basalt::core::kMtpChainMax * 4] = {};
+        float out_dp[basalt::core::kMtpChainMax * 4] = {};
+        int out_n[basalt::core::kMtpChainMax] = {};
+        for (int ci = 0; ci < count; ++ci) {
+            QfnSession& s = *ss[ord[ci]];
+            b_ids[ci] = s.b_;
+            b_R[ci] = Rw + (size_t) s.r0_ * HCN;
+            for (int r = 0; r < s.rows_; ++r) b_picks_buf[ci][r] = rt.win_out[s.r0_ + r];
+            if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) b_picks_buf[ci][s.kept_ - 1] = anchors[ord[ci]];
+            b_picks[ci] = b_picks_buf[ci];
+            b_pos0[ci] = s.pos0_;
+            b_kept[ci] = s.kept_;
+            s.n_dr_ = 0;
+        }
+        const int n_steps = count <= 4 ? std::min(4, std::max(par_mtp_steps_lo, 2)) : (count <= 8 ? std::min(2, par_mtp_steps_lo) : 1);
+        std::string berr;
+        if (rt.mtp.draft_batch_slots(b_ids, b_R, b_picks, b_pos0, b_kept, count, n_steps, out_dr, out_dp, out_n, 4, berr)) {
+            for (int ci = 0; ci < count; ++ci) {
+                QfnSession& s = *ss[ord[ci]];
+                s.n_dr_ = out_n[ci];
+                for (int k = 0; k < out_n[ci]; ++k) {
+                    s.dr_[k] = out_dr[ci * 4 + k];
+                    s.dp_[k] = out_dp[ci * 4 + k];
+                }
+                s.since_draft_ = 0;
+            }
+            rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+            if (!rt.commit_settle(err)) return {Status::Error, err};
+            return {};
+        }
+    }
     for (int ci = 0; ci < count; ++ci) {
         QfnSession& s = *ss[ord[ci]];
         const float* rows = Rw + (size_t) s.r0_ * HCN;

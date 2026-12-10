@@ -1,0 +1,31 @@
+services:
+  basalt-qwen4:
+    build:
+      context: .
+      dockerfile: Dockerfile.rtx5090
+    image: basalt-rtx5090:v0.7.2
+    container_name: basalt-qwen4
+    restart: unless-stopped
+    ipc: host
+    ulimits:
+      memlock: -1
+    ports:
+      - "8098:8098"
+    environment:
+      BASALT_BATCH_MTP_PAR: "1"
+      BASALT_SPEC_MAX_SLOTS: "4"
+      # Optional: load-time dense LoRA merge (0% runtime overhead)
+      # BASALT_PI_LORA_DIR: /pi-lora
+      # Optional: exact Q8_0 or MXFP4 MTP experts override (when using drafter=mtp)
+      # BASALT_MTP_EXPERTS_PATH: /models/mtp_experts_mxfp4.bin
+    volumes:
+      - ./models:/models:ro
+      - ./config.example.json:/app/config.json:ro
+      # - ./pi-lora:/pi-lora:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]

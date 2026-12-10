@@ -245,6 +245,10 @@ public:
     /// Copies a verify window's rows (all slots) out of the buffer the draft graphs also use, so each slot's
     /// `draft_seq` / `defer_rows` reads its own rows intact; null on failure.
     const float* keep_rows(const float* R_rows, int rows, std::string& err);
+    int max_t() const { return max_t_; }
+    bool draft_batch_slots(const int* ids, const float* const* R_rows, const int32_t* const* picks,
+                           const int64_t* pos0, const int* kept, int count, int n_steps,
+                           int32_t* out_dr, float* out_dp, int* out_n, int dr_stride, std::string& err);
     bool draft_seq(int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                    std::string& err, float* probs, int* n_drafts);
     /// The K/V cells [cell0, cell0 + n) of sequence `id` from window rows, no draft (`prefill` on that sequence).
@@ -374,6 +378,14 @@ private:
     uint8_t* dense_ = nullptr;
     uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;
+    bool experts_q8_0_ = false;
+    int experts_type_ = 0;
+    int32_t* b_dr_dev_ = nullptr;
+    float* b_dp_dev_ = nullptr;
+    int32_t* b_step_dev_ = nullptr;
+    int32_t* b_pos_dev_ = nullptr;
+    size_t b_cap_steps_ = 0;
+    uint64_t expert_blob_bytes_ = 0;
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

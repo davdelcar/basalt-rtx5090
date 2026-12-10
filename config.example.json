@@ -1,0 +1,31 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "alias": "qwen4-35b-a3b-nvfp4",
+      "model": "/models/ThinkingCap-Qwen4-35B-A3B-NVFP4.basalt",
+      "gpu": "0",
+      "max-context": 524288,
+      "kv": "int8",
+      "ple-io": "ram",
+      "drafter": "dflash2",
+      "spec": 8,
+      "suffix-draft": 3,
+      "max-running": 24,
+      "vision": "off"
+    }
+  ],
+  "engine": {
+    "resident-experts": true,
+    "vram-reserve-mib": 256,
+    "prompt-cache-root": 512,
+    "prompt-cache-every": 4096,
+    "conversation-cache-mib": 16384,
+    "conversation-cache-slots": 16,
+    "conversation-cache-min-tokens": 2048
+  },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8098
+  }
+}

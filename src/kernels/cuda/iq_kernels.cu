@@ -3294,11 +3294,18 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
-    if constexpr (TG == 40 || TG == 8 || TG == 46) {   // n_embd 2304 (NVFP4 rows of 144 calls, Q8_0 of 288): the unrolled row
+    if constexpr (TG == 40 || TG == 8 || TG == 46) {   // n_embd 2304/2048: the unrolled row
         constexpr int kc = TG == 40 ? 144 : 288;
+        constexpr int kc2k = TG == 40 ? 128 : 256;
         if (!g_old_kernels && L.n_embd == 2304) {
             native_gu_multi_kernel<TG, false, kc><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
+        }
+        if constexpr (TG == 8) {
+            if (!g_old_kernels && L.n_embd == 2048) {
+                native_gu_multi_kernel<8, false, kc2k><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                return;
+            }
         }
     }
     if constexpr (TG == 40) {   // NVFP4 n_embd 2048 (32 blocks * 4 calls = 128): the unrolled row

@@ -17,6 +17,18 @@
 
 namespace basalt::program::serve {
 
+static int basalt_spec_max_slots() {
+    static const int v = [] {
+        if (const char* e = std::getenv("BASALT_SPEC_MAX_SLOTS")) {
+            const int x = std::atoi(e);
+            if (x >= 0) return x;
+        }
+        return 8;
+    }();
+    return v;
+}
+
+
 // A/B switch while the draft cost model is measured: BASALT_EXP_DRAFT_COST=1 prices a round's draft rows (DraftCost)
 static bool draft_cost_on() {
     static const bool on = [] {
@@ -748,14 +760,15 @@ bool Runtime::batch_round() {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
-        const int slot_cap_by_n = total_act >= 24 ? 2 : total_act >= 6 ? 3 : total_act >= 2 ? 5 : cap;
-        spec_cap = cap;
+        const bool no_spec_conc = total_act > basalt_spec_max_slots();
+        const int slot_cap_by_n = no_spec_conc ? 1 : total_act >= 24 ? 2 : total_act >= 6 ? 3 : total_act >= 2 ? 5 : cap;
+        spec_cap = no_spec_conc ? total_act : cap;
         per_slot_cap = std::min(cap, slot_cap_by_n);
         wins.resize(slots_in.size());
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
-        if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
+        if (!no_spec_conc && slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
@@ -769,6 +782,11 @@ bool Runtime::batch_round() {
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
+                rows[(size_t) i] = wins[(size_t) i].T;
+            }
+        } else if (no_spec_conc) {
+            for (int i = 0; i < n_local; ++i) {
+                slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], 1);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
         } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
@@ -1071,7 +1089,8 @@ bool Runtime::batch_round() {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
-    const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
+    const bool allow_spec_n = n_act <= basalt_spec_max_slots();
+    const bool spec = allow_spec_n && (!measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act));
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
@@ -1209,7 +1228,8 @@ bool Runtime::batch_round() {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
-            if (confident && wins[i].want > 0)
+            if (!allow_spec_n) wins[i].want = 0;
+            else if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             if (wins[i].want > 0) {

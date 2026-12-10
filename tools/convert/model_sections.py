@@ -596,16 +596,25 @@ class Mtp:
         return ("\n".join(self.dense_lines) + "\n").encode("utf-8")
 
     @property
+    def _dims(self):
+        gu_t, dn_t = (self.manifest[n] for n in MTP_EXPERTS)
+        ne, ff2, h = gu_t["shape"]
+        ff = ff2 // 2
+        if dn_t["shape"] != [ne, h, ff] or ff2 != 2 * ff:
+            raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
+        return ne, ff, h
+
+    @property
     def expert_bytes(self) -> int:
-        return MTP_NE * 3 * (MTP_H * MTP_FF * 18 // 64)
+        ne, ff, h = self._dims
+        return ne * 3 * (h * ff * 18 // 64)
 
     def expert_chunks(self, pool=None, depth: int = 16):
-        """512 blobs, one per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
+        """One Q2_0 blob per expert, at the manifest's own (ne, ff, h) widths."""
         gu_t, dn_t = (self.manifest[n] for n in MTP_EXPERTS)
-        if gu_t["shape"] != [MTP_NE, 2 * MTP_FF, MTP_H] or dn_t["shape"] != [MTP_NE, MTP_H, MTP_FF]:
-            raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
+        ne, ff, h = self._dims
         gu_path, dn_path = str(self.src / gu_t["file"]), str(self.src / dn_t["file"])
-        jobs = ((gu_path, dn_path, MTP_H, MTP_FF, e) for e in range(MTP_NE))
+        jobs = ((gu_path, dn_path, h, ff, e) for e in range(ne))
         if pool is not None:
             yield from bounded_imap(pool, _mtp_expert_job, jobs, depth)
             return

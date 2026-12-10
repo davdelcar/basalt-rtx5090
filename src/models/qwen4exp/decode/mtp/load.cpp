@@ -1,3 +1,4 @@
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
@@ -100,17 +101,46 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the routed experts, one Q2_0 blob each
+    // ---- the routed experts: exact Q8_0 via BASALT_MTP_EXPERTS_PATH or default Q2_0
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
-        if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
-            err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
+        auto exp_slice = files.experts;
+        if (const char* ov = std::getenv("BASALT_MTP_EXPERTS_PATH"); ov && ov[0]) {
+            exp_slice = basalt::core::FileRange(ov);
+        }
+        const auto q8_L = basalt::kernels::native_expert_layout(8, 8, g.n_embd, g.n_ff);
+        const uint64_t q8_bytes = (uint64_t) g.n_expert * (uint64_t) q8_L.bytes;
+        const uint64_t q8_stride = basalt::kernels::native_expert_stride(8, q8_L.bytes);
+        const auto fp4_L = basalt::kernels::native_expert_layout(39, 39, g.n_embd, g.n_ff);
+        const uint64_t fp4_bytes = (uint64_t) g.n_expert * (uint64_t) fp4_L.bytes;
+        const uint64_t fp4_stride = basalt::kernels::native_expert_stride(39, fp4_L.bytes);
+        const uint64_t q2_bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+        uint64_t bytes = q2_bytes;
+        if (!exp_slice.empty() && exp_slice.exists() && exp_slice.size() == fp4_bytes && fp4_stride == fp4_L.bytes) {
+            experts_q8_0_ = true;
+            experts_type_ = 39;
+            expert_blob_bytes_ = fp4_stride;
+            bytes = fp4_bytes;
+            basalt::log::info("basalt mtp", "draft experts: exact MXFP4 (%llu MiB)", (unsigned long long) (bytes >> 20));
+        } else if (!exp_slice.empty() && exp_slice.exists() && exp_slice.size() >= q8_bytes && q8_stride == q8_L.bytes) {
+            experts_q8_0_ = true;
+            experts_type_ = 8;
+            expert_blob_bytes_ = q8_stride;
+            bytes = q8_bytes;
+            basalt::log::info("basalt mtp", "draft experts: exact Q8_0 (%llu MiB)", (unsigned long long) (bytes >> 20));
+        } else {
+            experts_q8_0_ = false;
+            experts_type_ = 0;
+            expert_blob_bytes_ = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+            bytes = q2_bytes;
+        }
+        if (exp_slice.empty() || !exp_slice.exists() || exp_slice.size() < bytes) {
+            err = "mtp: " + exp_slice.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
         LoadItem it;
-        it.file = plan.file(files.experts.path);
-        it.off = files.experts.offset;
+        it.file = plan.file(exp_slice.path);
+        it.off = exp_slice.offset;
         it.bytes = bytes;
         it.dev = experts_;
         it.device = device_;
@@ -251,8 +281,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);
         xn_ = b.take<float>(T * HC * N);
-        xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), 8));
-        xq2_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), 8));
+        xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), (int) std::max<uint64_t>(8, T)));
+        xq2_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), (int) std::max<uint64_t>(8, T)));
         xqr_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, 1));
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
@@ -265,7 +295,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
+        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 36); hit_xs_ = b.take<float>(T * (N / 32));
         hit_scratch_ = b.take<uint8_t>(basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
         sh_scratch_ = (float*) b.take<uint8_t>(basalt::kernels::shared_expert_scratch_bytes(g.n_ff));
         out_ids_ = b.take<int32_t>(T + 4);
