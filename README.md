@@ -8,16 +8,18 @@ A custom fork of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`v0.7.
 
 All runs in Docker (`basalt-rtx5090:v0.7.2`, 0% PCIe spill, 0% LoRA runtime overhead).
 
-### Engine: Upstream vs RTX 5090 Fork
+### Engine: `Strata` vs `Basalt v0.7.2` (Upstream) vs This Fork (`RTX 5090`)
 
-| Metric | Upstream `v0.7.2` / `Strata` | **This Fork (`RTX 5090`)** | Gain |
-|---|---:|---:|---:|
-| **Context / agent (`--kv int8`)** | `24K` (`Strata` static KV) | **`512K–1M`** (elastic KV) | **21×–42×** |
-| **32K Prefill (`NIAH`)** | `11.8K tok/s` (`Strata`) | **`28.8K tok/s`** (`NVFP4`) | **+144%** |
-| **MTP Draft Latency (4 agents)** | `8.83 ms` (serial) | **`3.82 ms`** (zero-sync par) | **2.3× faster** |
-| **16 Agents (`IQ3_S`)** | `~950 tok/s` (upstream `v0.7.2`) | **`1,516 tok/s`** | **+60%** |
-| **24 Agents (`IQ3_S` → `NVFP4`)** | `~1,020 tok/s` (upstream `v0.7.2`) | **`1,619` → `1,808 tok/s`** | **+59% / +77%** |
-| **MTP Drafter VRAM** | `816 MiB` (`Q8_0`) | **`408 MiB`** (`MXFP4`) | **-50% VRAM** |
+| Metric | `Strata 0.1.78` (original) | `Basalt v0.7.2` (upstream) | **This Fork (`RTX 5090`)** | Gain |
+|---|---:|---:|---:|---:|
+| **Context / agent (`--kv int8`)** | `24K` (static KV) | `1M` (elastic KV) | **`512K–1M`** (elastic KV) | **21×–42× vs Strata** |
+| **32K Prefill (`NIAH`)** | `11.8K tok/s` | `18.4K tok/s` | **`28.8K tok/s`** (`NVFP4`) | **+144% vs Strata · +57% vs Basalt** |
+| **Prefix Reuse TTFT (8×8.8K)** | `1.11s` | `0.33s` | **`0.33s`** *(min `0.10s`)* | **3.4× faster vs Strata** |
+| **MTP Draft Latency (4 agents)** | — | `8.83 ms` (serial) | **`3.82 ms`** (zero-sync par) | **2.3× faster vs Basalt** |
+| **1-Agent Code** | — | `575 tok/s` (`IQ3_S`) | **`702 tok/s`** *(peak `842`)* | **+22% vs Basalt** |
+| **16 Agents** | — | `~950 tok/s` (`IQ3_S`) | **`1,516` → `1,580 tok/s`** | **+60% / +66% vs Basalt** |
+| **24 Agents** | — | `~1,020 tok/s` (`IQ3_S`) | **`1,619` → `1,808 tok/s`** | **+59% / +77% vs Basalt** |
+| **MTP Drafter VRAM** | — | `816 MiB` (`Q8_0`) | **`408 MiB`** (`MXFP4`) | **-50% VRAM vs Basalt** |
 
 ### Model: Original `Qwen4-35B-A3B` vs `ThinkingCap NVFP4` (Both on This Fork)
 
