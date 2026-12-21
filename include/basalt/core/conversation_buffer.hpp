@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -45,6 +46,12 @@ public:
     size_t bytes() const {
         size_t n = segments_.capacity() * sizeof(Segment);
         for (const auto& segment : segments_) n += segment.capacity();
+        return n;
+    }
+    size_t full_segments() const {
+        size_t n = 0;
+        for (const auto& segment : segments_)
+            if (segment.size() == segment.capacity() && segment.capacity() == segment_bytes) ++n;
         return n;
     }
     // Includes the old directory while reserve allocates its replacement.
@@ -102,12 +109,24 @@ public:
 private:
     // a segment's bytes are written by the caller (a fill value or a copy), never zeroed first by the vector itself
     template <class T>
-    struct NoInit : std::allocator<T> {
+    struct NoInit {
+        using value_type = T;
+        using is_always_equal = std::true_type;
+        using propagate_on_container_move_assignment = std::true_type;
         template <class U> struct rebind { using other = NoInit<U>; };
         NoInit() = default;
         template <class U> NoInit(const NoInit<U>&) noexcept {}
+        T* allocate(size_t n) {
+            if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
+            return static_cast<T*>(basalt::platform::alloc_reclaimable(n * sizeof(T)));
+        }
+        void deallocate(T* p, size_t n) noexcept {
+            basalt::platform::free_reclaimable(p, n * sizeof(T));
+        }
         template <class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
         template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+        template <class U> bool operator==(const NoInit<U>&) const noexcept { return true; }
+        template <class U> bool operator!=(const NoInit<U>&) const noexcept { return false; }
     };
     using Segment = std::vector<uint8_t, NoInit<uint8_t>>;
     friend class ConversationSegmentPool;
@@ -194,13 +213,32 @@ public:
         for (size_t n : sizes) {
             for (size_t i = free_.size(); i-- > 0;) {
                 const size_t cap = free_[i].capacity();
-                if (used[i] || cap < n || cap - n > std::max<size_t>(65536, n / 8)) continue;
+                if (used[i] || !compatible(cap, n)) continue;
                 used[i] = true;
                 bytes += n;
                 break;
             }
         }
         return bytes;
+    }
+    // Keep compatible ready allocations for a replacement plan; discard only
+    // unmatched allocations so obsolete tails cannot occupy the shared cap.
+    std::vector<size_t> retain_for(const std::vector<size_t>& sizes) {
+        std::vector<bool> used(free_.size());
+        std::vector<size_t> missing;
+        for (size_t n : sizes) {
+            bool found = false;
+            for (size_t i = free_.size(); i-- > 0;) {
+                if (used[i] || !compatible(free_[i].capacity(), n)) continue;
+                used[i] = true;
+                found = true;
+                break;
+            }
+            if (!found) missing.push_back(n);
+        }
+        for (size_t i = free_.size(); i-- > 0;)
+            if (!used[i]) free_.erase(free_.begin() + (std::ptrdiff_t) i);
+        return missing;
     }
     void clear(bool reclaim_heap = true) {
         const bool freed = !free_.empty();
@@ -234,14 +272,16 @@ public:
 
 private:
     friend class ConversationBuffer;
+    static bool compatible(size_t capacity, size_t need) {
+        return capacity >= need && capacity - need <= std::max<size_t>(65536, need / 8);
+    }
     std::vector<ConversationBuffer::Segment> free_;
 };
 
 inline ConversationBuffer::Segment ConversationBuffer::take_segment(ConversationSegmentPool* pool, size_t capacity) {
     if (!pool) return {};
     for (size_t i = pool->free_.size(); i-- > 0;) {
-        if (pool->free_[i].capacity() < capacity ||
-            pool->free_[i].capacity() - capacity > std::max<size_t>(65536, capacity / 8)) continue;
+        if (!ConversationSegmentPool::compatible(pool->free_[i].capacity(), capacity)) continue;
         Segment segment = std::move(pool->free_[i]);
         pool->free_.erase(pool->free_.begin() + (std::ptrdiff_t) i);
         return segment;

@@ -2,13 +2,13 @@
 
 > **Language:** **English** | [Español](README.es.md)
 
-A custom fork of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`v0.7.2`, base commit `36ce9ad1`) engineered to maximize **single- and multi-agent local LLM throughput on a single NVIDIA RTX 5090 (32 GB VRAM, Blackwell `sm_120`)** with **strictly lossless serving (`--kv int8`, 0% PCIe spill)** and **stock hardware settings** (no GPU overclocking, no clock locking, no power-limit changes).
+A custom fork of [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (synced with upstream `main`, supporting **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano**, and **Muse Glimmer 1.5**) engineered to maximize **single- and multi-agent local LLM throughput on a single NVIDIA RTX 5090 (32 GB VRAM, Blackwell `sm_120`)** with **strictly lossless serving (`--kv int8`, 0% PCIe spill)** and **stock hardware settings** (no GPU overclocking, no clock locking, no power-limit changes).
 
 ---
 
 ## Headline Results (RTX 5090 32 GB, Stock Clocks, `--kv int8`)
 
-All runs in Docker (`basalt-rtx5090:v0.7.2`, 0% PCIe spill, 0% LoRA runtime overhead).
+Measured on `Qwen4-35B-A3B` in Docker (0% PCIe spill, 0% LoRA runtime overhead).
 
 ### Engine: `Strata` vs `Basalt v0.7.2` (Upstream) vs This Fork (`RTX 5090`)
 
@@ -17,7 +17,6 @@ All runs in Docker (`basalt-rtx5090:v0.7.2`, 0% PCIe spill, 0% LoRA runtime over
 | **Context / agent (`--kv int8`)** | `24K` (static KV) | `1M` (elastic KV) | **`512K–1M`** (elastic KV) | **21×–42× vs Strata** |
 | **32K Prefill (`NIAH`)** | `11.8K tok/s` | `18.4K tok/s` | **`28.8K tok/s`** (`NVFP4`) | **+144% vs Strata · +57% vs Basalt** |
 | **Prefix Reuse TTFT (8×8.8K)** | `1.11s` | `0.33s` | **`0.33s`** *(min `0.10s`)* | **3.4× faster vs Strata** |
-| **MTP Draft Latency (4 agents)** | — | `8.83 ms` (serial) | **`3.82 ms`** (zero-sync par) | **2.3× faster vs Basalt** |
 | **1-Agent Code** | — | `575 tok/s` (`IQ3_S`) | **`702 tok/s`** *(peak `842`)* | **+22% vs Basalt** |
 | **16 Agents** | — | `~950 tok/s` (`IQ3_S`) | **`1,516` → `1,580 tok/s`** | **+60% / +66% vs Basalt** |
 | **24 Agents** | — | `~1,020 tok/s` (`IQ3_S`) | **`1,619` → `1,808 tok/s`** | **+59% / +77% vs Basalt** |
@@ -38,57 +37,33 @@ All runs in Docker (`basalt-rtx5090:v0.7.2`, 0% PCIe spill, 0% LoRA runtime over
 
 ---
 
-## Optimizations Implemented
+## Fork-Specific Optimizations (on top of Upstream `main`)
 
-### 1. Adaptive Speculative Concurrency Cutoff (`BASALT_SPEC_MAX_SLOTS`)
+Upstream `jesdga95/basalt` now includes native multi-slot parallel MTP (`MtpDrafter::draft_slots`), `DraftCost` adaptive draft pruning, and bucketed batch CUDA graph pre-capture. This fork preserves the following RTX 5090 additions on top of upstream:
+
+### 1. Optional Speculative Concurrency Cutoff (`BASALT_SPEC_MAX_SLOTS`)
 - **File**: `src/program/serve/batch_round.cpp`
-- **Problem**: Upstream `v0.7.2` ran speculative drafting even at `8–24` concurrent slots, causing MoE verification to activate nearly all 256 experts per round and stalling multi-agent throughput.
-- **Fix & Impact**: Enables speculative drafting for `1..BASALT_SPEC_MAX_SLOTS` (optimal: `4` on 32 GB RTX 5090) and disables it above that threshold, yielding **`+6%` to `+40%`** higher throughput across `8–24` concurrent agents (both with MTP and DFlash 2).
+- **Behavior**: Leaves upstream's `DraftCost` active by default, and allows setting `BASALT_SPEC_MAX_SLOTS=N` (e.g., `4`) to hard-cap speculative drafting above `N` concurrent slots.
 
-### 2. High-Concurrency DFlash 2 Commit Skip (`skip_df_commit`)
-- **File**: `src/models/qwen4exp/serve/qfn_session.cpp`
-- **Problem**: Even when drafting was turned off at `n > BASALT_SPEC_MAX_SLOTS`, the trunk still executed `dflash2.commit_window()` every round.
-- **Fix & Impact**: Skips `dflash2.commit_window()` when `n > BASALT_SPEC_MAX_SLOTS` and safely advances the ring window via `forget_before(slot, pos + kept)` so dropping back to low concurrency remains 100% consistent. **Gain**: **`+2.5%` at `CONC_8`** and **`+5.4%` at `CONC_16`**.
+### 2. Native `MXFP4` (`type=39`) & Exact `Q8_0` MTP Expert Loader (`BASALT_MTP_EXPERTS_PATH`)
+- **Files**: `src/models/qwen4exp/decode/mtp/load.cpp`, `forward.cpp`, `slots.cpp`
+- **Behavior**: Auto-detects `MXFP4` (`408 MiB`, 4.25 bpw) or exact `Q8_0` (`816 MiB`) MTP expert blobs for both single-slot and multi-slot (`draft_slots`) paths, cutting MTP VRAM footprint in **half (`-408 MiB`)** with zero quality loss.
 
-### 3. Zero-Sync Parallel Batched MTP Drafting (`BASALT_BATCH_MTP_PAR=1`)
-- **Files**: `src/models/qwen4exp/decode/mtp/batching.cpp`, `src/models/qwen4exp/serve/qfn_session.cpp`, `include/basalt/models/qwen4exp/decode/mtp.hpp`
-- **Problem**: Sequential per-slot MTP drafting read the MTP expert weights once per slot, and per-step host synchronization introduced `n_steps` GPU-CPU pipeline stalls per round.
-- **Fix & Impact**: Batches all active slots into a single forward pass per draft step, pre-stages step/pos metadata on device once, chains `out_ids_ -> tok_` D2D on GPU, and performs a single `cudaStreamSynchronize` after the loop — cutting draft latency by **`2.3×`** (`8.83 ms → 3.82 ms`).
+### 3. Load-Time Dense LoRA Merge with 0% Inference Overhead (`BASALT_PI_LORA_DIR`)
+- **Files**: `src/models/qwen4exp/decode/native_dense.cpp`, `src/kernels/cuda/iq_kernels_launch.cuh`
+- **Behavior**: Merges dense `q_proj`/`v_proj` LoRA adapters (e.g., `AtomicChat/Qwen4-35B-A3B-Pi-LoRA`) directly into `BF16`, `Q5_K`, or `Q8_0` weights as `Q8_0` at model load time (**0% runtime overhead**, `+6.3 MiB` VRAM), with an unrolled `Q8_0` (`n_embd=2048`, `kc=256`) CUDA kernel path and `kA3bShape` fused hyper-connection read in MTP.
 
-### 4. Native `MXFP4` (`type=39`) & Exact `Q8_0` MTP Expert Loader (`BASALT_MTP_EXPERTS_PATH`)
-- **Files**: `src/models/qwen4exp/decode/mtp/load.cpp`, `forward.cpp`, `batching.cpp`
-- **Fix & Impact**: Auto-detects `MXFP4` (`408 MiB`, 4.25 bpw) or exact `Q8_0` (`816 MiB`) MTP expert blobs. `MXFP4` cuts MTP VRAM footprint in **half (`-408 MiB`)** while preserving `Q8_0` acceptance rates and zero quality loss (purely speculative).
-
-### 5. Load-Time Dense LoRA Merge with 0% Inference Overhead (`BASALT_PI_LORA_DIR`)
-- **Files**: `src/models/qwen4exp/decode/native_dense.cpp`, `src/kernels/cuda/iq_kernels.cu`
-- **Fix & Impact**: Merges dense `q_proj`/`v_proj` LoRA adapters (e.g., `AtomicChat/Qwen4-35B-A3B-Pi-LoRA`, `r=8, alpha=16, scale=2.0`) directly into `BF16`, `Q5_K`, or `Q8_0` weights as `Q8_0` at model load time (**0% runtime overhead**, `+6.3 MiB` VRAM). Includes `bf16_as_q8_0` native dense loading and an unrolled `Q8_0` (`kc == 256`) CUDA kernel path.
-
-### 6. Compact Startup Batch CUDA Graph Pre-Capture
-- **Files**: `src/models/qwen4exp/serve/qfn_engine.hpp`, `qfn_serve.cpp`, `qfn_session.cpp`
-- **Fix & Impact**: Pre-captures key batch sizes (`1..16`, step 8 to 64, step 16 to 256) in `~0.4 s` at startup, eliminating cold graph captures during multi-agent bursts.
-
-### 7. `compressed-tensors` NVFP4 Converter Support
-- **Files**: `tools/convert/checkpoint.py`, `tools/convert/convert.py`, `tools/convert/model_sections.py`, `tools/convert/dmtp_attach.py`
-- **Fix & Impact**: Adds native conversion support for HuggingFace `compressed-tensors` NVFP4 checkpoints (`weight_packed` + `weight_scale` + `weight_global_scale` with `scale_2 = 1.0 / weight_global_scale`), dynamic `ple_dim` from `config.json`, and `256`-expert MTP packing.
-
----
-
-## Drafter Comparison (RTX 5090, `--kv int8`)
-
-| Drafter | 1-Agent Code | 4 Agents | 16 Agents | VRAM | Verdict |
-|---|---:|---:|---:|---:|---|
-| **`dflash2` + `skip_df_commit`** | **`664 tok/s`** | **`850 tok/s`** | **`1,516 tok/s`** | **`20.9 GiB`** | **Best overall** |
-| **`mtp` (`MXFP4` + Zero-Sync)** | `630 tok/s` | `823 tok/s` | `1,473 tok/s` | `21.1 GiB` | Best fallback |
-| **`dmtp` hybrid** | `419 tok/s` | `542 tok/s` | `1,243 tok/s` | `31.7 GiB` | Spills to PCIe on 32 GB |
+### 4. `compressed-tensors` NVFP4 Converter Support
+- **Files**: `tools/convert/checkpoint_experts.py`, `tools/convert/convert_sources.py`, `tools/convert/dmtp_attach.py`, `src/models/qwen4exp/decode/dmtp_load.cpp`
+- **Behavior**: Adds native conversion support for HuggingFace `compressed-tensors` NVFP4 MoE checkpoints (`weight_packed` + `weight_scale` + `weight_global_scale` with `scale_2 = 1.0 / weight_global_scale`).
 
 ---
 
 ## Environment Variables
 
-| Variable | Recommended | Effect |
+| Variable | Default / Recommended | Effect |
 |---|---:|---|
-| `BASALT_SPEC_MAX_SLOTS` | `4` | Drafting cutoff (`+6%` to `+40%` at `8–24` agents) |
-| `BASALT_BATCH_MTP_PAR` | `1` | Zero-sync parallel MTP drafting (`2.3×` faster draft) |
+| `BASALT_SPEC_MAX_SLOTS` | unset (`DraftCost`) / `4` | Optional hard cutoff for speculative drafting at high concurrency |
 | `BASALT_PI_LORA_DIR` | `/pi-lora` | Load-time dense LoRA merge (`0%` runtime overhead) |
 | `BASALT_MTP_EXPERTS_PATH` | `*.bin` | `MXFP4` (`408 MiB`, `-50%` VRAM) or `Q8_0` MTP experts |
 | `BASALT_PROMOTE_DENSE_Q8` | `0` | Keep `0` (promoting all `Q5_K` costs `-3%` bandwidth) |
@@ -122,6 +97,25 @@ For additional notes, see [RTX5090.md](RTX5090.md) and upstream Basalt documenta
 
 ---
 
+## Upstream Supported Models
+
+| Model | Context | Drafter | Images | Pack | Precision |
+|---|---|---|---|---|---|
+| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
+| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
+| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
+| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
+| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
+| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
+| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
+| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
+| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [precision](docs/precision/mistral5.md) |
+| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) ([STQ](docs/models/museglimmer.md#stq-packs)) | [precision](docs/precision/museglimmer.md) |
+| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/precision/glm-5-3-flash.md#against-the-bf16-reference) |
+
+---
+
 ## Upstream Credits & License
 
-This repository is a performance fork of **[Basalt](https://github.com/jesdga95/basalt)** (`v0.7.2`, MIT License) by [`jesdga95`](https://github.com/jesdga95) and contributors. Upstream builds on [Strata](https://github.com/Niko1221/Strata) (MIT), [Infernix](https://github.com/Wallawalla47/Infernix) (Apache-2.0), [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), and [NInfer](https://github.com/Neroued/ninfer) (Apache-2.0). See [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES) and [LICENSE](LICENSE).
+This repository is a performance fork of **[Basalt](https://github.com/jesdga95/basalt)** (MIT License) by [`jesdga95`](https://github.com/jesdga95) and contributors. Upstream builds on [Strata](https://github.com/Niko1221/Strata) (MIT), [Infernix](https://github.com/Wallawalla47/Infernix) (Apache-2.0), [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), and [NInfer](https://github.com/Neroued/ninfer) (Apache-2.0). See [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES) and [LICENSE](LICENSE).

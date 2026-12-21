@@ -1,8 +1,8 @@
 // tests/models/qwen4exp/kernels/qsa_scores_parity.cpp - the decode indexer (block scores, then the cluster top-k): the scores bitwise against
 // the per-block reference kernel and within double-precision error of a CPU reference, at the real indexer geometry (tails
-// with and without cells, windows of 1..8 rows), for the single-sequence and the segment entry points; the selection
-// identical to the reference top-k on continuous, tied and equal scores; then a microbench line per kernel with the keys
-// warm in L2 and flushed from it.
+// with and without cells, windows of 1..8 rows), for the single-sequence and the segment entry points; a row's scores the
+// same in every window width; the selection identical to the reference top-k on continuous, tied and equal scores; then
+// a microbench line per kernel with the keys warm in L2 and flushed from it.
 //   qsa_scores_parity [iters]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -59,6 +59,71 @@ double time_us(cudaStream_t st, int iters, char* flush, size_t flush_n, const st
     }
     return tot / iters * 1000.0;
 }
+
+// The prompt scorer rounds its operands to BF16. Random multiples of 1/32 keep all products and
+// sums exact, so a misplaced score or a changed head sum cannot hide behind an error tolerance.
+void prompt_scores(cudaStream_t st) {
+    if (!k::qsa_block_scores_bf16_ready(S_)) return;
+    constexpr int rows = 37, cols = 8195;
+    std::mt19937 rng(21);
+    auto fill = [&](std::vector<float>& x) {
+        for (auto& v : x) v = ((int) (rng() % 63) - 31) / 32.f;
+    };
+    std::vector<float> keys(cols * ID), q(rows * IQ * ID), dead(ID);
+    fill(keys);
+    fill(q);
+    fill(dead);
+    std::vector<int32_t> steps(rows * k::kStepCount);
+    const int lengths[] = {0, 1, 31, 32, 33, 63, 64, 65, 4097, 8193};
+    for (int r = 0; r < rows; ++r) {
+        const int n = lengths[r % 10];
+        steps[r * k::kStepCount + k::kStepNBid] = n;
+        steps[r * k::kStepCount + k::kStepNKv] = n * R;
+    }
+    auto* dk = dalloc<float>(keys.size());
+    auto* dq = dalloc<float>(q.size());
+    auto* dd = dalloc<float>(dead.size());
+    auto* ds = dalloc<int32_t>(steps.size());
+    auto* out = dalloc<float>(rows * cols);
+    up(dk, keys);
+    up(dq, q);
+    up(dd, dead);
+    up(ds, steps);
+    auto run = [&](int first, int count) {
+        ck(cudaMemsetAsync(out, 0xff, count * cols * sizeof(float), st), "clear");
+        if (!k::qsa_block_scores_bf16(dk, ID, dd, dq + first * IQ * ID, ds + first * k::kStepCount, count,
+                                      cols, S_, out, st, cols)) ++g_fail;
+        ck(cudaStreamSynchronize(st), "prompt scores");
+        return down(out, count * cols);
+    };
+    const auto batch = run(0, rows);
+    double abs_err = 0, rel_err = 0;
+    int diff = 0;
+    for (int r = 0; r < rows; ++r) {
+        const auto single = run(r, 1);
+        const float* row = batch.data() + r * cols;
+        diff += std::memcmp(single.data(), row, cols * sizeof(float)) != 0;
+        const int n = steps[r * k::kStepCount + k::kStepNBid];
+        for (int b = 0; b <= n; ++b) {
+            const float* key = b == n ? dead.data() : keys.data() + b * ID;
+            double ref = 0;
+            for (int h = 0; h < IQ; ++h) {
+                double dot = 0;
+                for (int i = 0; i < ID; ++i) dot += (double) key[i] * q[(r * IQ + h) * ID + i];
+                ref += std::max(0., dot);
+            }
+            const double e = std::abs(row[b] - ref);
+            abs_err = std::max(abs_err, e);
+            rel_err = std::max(rel_err, e / std::max(1e-12, ref));
+            if (row[b] != ref) ++g_fail;
+        }
+        for (int b = n + 1; b < cols; ++b) if (!std::isnan(row[b])) ++g_fail;
+    }
+    if (diff) ++g_fail;
+    std::printf("prompt scores: CPU max abs %.3g rel %.3g, %d rows differ by position or width\n", abs_err, rel_err, diff);
+    for (void* p : {(void*) dk, (void*) dq, (void*) dd, (void*) ds, (void*) out}) ck(cudaFree(p), "free");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -77,6 +142,7 @@ int main(int argc, char** argv) {
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream");
 
+    prompt_scores(st);
     struct Case { const char* label; int nq; std::vector<int> nbid; std::vector<int> nkv; };
     const std::vector<Case> cases = {
         {"1 row, 12.5k blocks, tail", 1, {12500}, {50003}},
@@ -128,6 +194,52 @@ int main(int argc, char** argv) {
         g_fail += !ok;
         std::printf("%-30s decode vs reference: %s; vs CPU double: max |d| %.3g, max rel %.3g  %s\n", c.label,
                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
+    }
+
+    {   // width invariance: a query's scores in a window of 1..8 rows are its scores alone (the window kernels differ by
+        // width), at the session stride (10 layers' rows interleaved) and 129K cells
+        const int L = 10, nq = 8;
+        const int64_t ps = (int64_t) ID * L, mb = 132096 / R + 1;
+        std::vector<float> kh((size_t) mb * ps);
+        for (auto& x : kh) x = nd(rng);
+        float* d_k = dalloc<float>(kh.size());
+        up(d_k, kh);
+        std::vector<float> q((size_t) nq * IQ * ID);
+        for (auto& x : q) x = nd(rng);
+        up(d_q, q);
+        std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
+        for (int i = 0; i < nq; ++i) {
+            const int64_t nkv = 132096 - 7 + i;
+            steps[i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
+            steps[i * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / R);
+            steps[i * k::kStepCount + k::kStepWidth] = 1;
+        }
+        up(d_steps, steps);
+        int bad = 0;
+        for (int w = 1; w <= nq; ++w) {
+            ck(cudaMemset(d_a, 0, (size_t) w * mb * 4), "z");
+            k::qsa_block_scores(d_k, ps, d_dead, d_q, d_steps, w, mb, S_, d_a, st, -1, true);
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto got = down(d_a, (size_t) w * mb);
+            if (w == nq) {   // and the reference kernel at this stride
+                ck(cudaMemset(d_b, 0, (size_t) w * mb * 4), "z");
+                k::qsa_block_scores(d_k, ps, d_dead, d_q, d_steps, w, mb, S_, d_b, st, mb, false);
+                ck(cudaStreamSynchronize(st), "sync");
+                const auto ref = down(d_b, (size_t) w * mb);
+                bad += std::memcmp(got.data(), ref.data(), got.size() * 4) != 0;
+            }
+            for (int i = 0; i < w; ++i) {
+                ck(cudaMemset(d_b, 0, (size_t) mb * 4), "z");
+                k::qsa_block_scores(d_k, ps, d_dead, d_q + (size_t) i * IQ * ID, d_steps + i * k::kStepCount, 1, mb, S_, d_b, st, -1, true);
+                ck(cudaStreamSynchronize(st), "sync");
+                const auto one = down(d_b, (size_t) mb);
+                bad += std::memcmp(got.data() + (size_t) i * mb, one.data(), (size_t) mb * 4) != 0;
+            }
+        }
+        g_fail += bad != 0;
+        std::printf("%-30s every row of windows 1..8 vs the row alone and the reference: %s  %s\n", "width invariance, 129K", bad ? "DIFFERS" : "bitwise",
+                    bad ? "FAIL" : "ok");
+        ck(cudaFree(d_k), "free");
     }
 
     {   // the segment entry: rows on two slots with different keys and lengths, against the reference kernel per slot
@@ -279,9 +391,11 @@ int main(int argc, char** argv) {
             std::printf("bench top-k nq=%d: %7.2f us/call\n", nq, us);
         }
     }
-    {   // microbench at the serving depths: 3 to 8 rows, the keys of 40K and 131K contexts, warm and flushed
-        const int64_t mb = 131072 / R + 1;
-        std::vector<float> kh((size_t) mb * ID);
+    {   // microbench at the serving depths: windows of 1 to 8 rows, the keys of 65K, 129K and 223K contexts at the session
+        // stride (10 layers' rows interleaved), warm and flushed
+        const int L = 10;
+        const int64_t ps = (int64_t) ID * L, mb = 228352 / R + 1;
+        std::vector<float> kh((size_t) mb * ps);
         for (auto& x : kh) x = nd(rng);
         float* d_k = dalloc<float>(kh.size());
         up(d_k, kh);
@@ -291,11 +405,11 @@ int main(int argc, char** argv) {
         up(d_q, q);
         const size_t flush_n = 256u << 20;
         char* flush = dalloc<char>(flush_n);
-        for (int nq : {3, 4, 5, 6, 7, 8})
-        for (int64_t ctx : {40960, 131072}) {
+        for (int64_t ctx : {66560, 132096, 228352})
+        for (int nq = 1; nq <= 8; ++nq) {
             std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
             for (int i = 0; i < nq; ++i) {
-                const int64_t nkv = ctx - nq + i;
+                const int64_t nkv = ctx - nq + i + 1;
                 steps[i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
                 steps[i * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / R);
                 steps[i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(nkv, S_);
@@ -304,7 +418,7 @@ int main(int argc, char** argv) {
             const double bytes = (double) (ctx / R) * ID * 4;
             for (int cold = 0; cold < 2; ++cold) {
                 const double us = time_us(st, iters, cold ? flush : nullptr, flush_n,
-                                          [&] { k::qsa_block_scores(d_k, (int64_t) ID, d_dead, d_q, d_steps, nq, mb, S_, d_s, st, -1, true); });
+                                          [&] { k::qsa_block_scores(d_k, ps, d_dead, d_q, d_steps, nq, mb, S_, d_s, st, -1, true); });
                 std::printf("bench scores %d rows, %6lld cells, keys %-5s: %7.2f us/call, keys %.1f MB = %.0f GB/s\n", nq,
                             (long long) ctx, cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
             }
