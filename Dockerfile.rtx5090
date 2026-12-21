@@ -1,40 +1,46 @@
 # Multi-stage CUDA 13.0.2 build & runtime for NVIDIA RTX 5090 (Blackwell sm_120)
-FROM nvidia/cuda:13.0.2-devel-ubuntu24.04 AS builder
+ARG CUDA_TAG=13.0.2
+ARG BASALT_MODELS=qwen4exp
+
+FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
+
+ARG BASALT_MODELS
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    cmake ninja-build git build-essential \
+    ca-certificates cmake ninja-build git build-essential python3 \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /src
-COPY . /src
+WORKDIR /opt/basalt
+COPY . /opt/basalt/
 
-RUN cmake -S /src -B /src/build -G Ninja \
+RUN cmake -S /opt/basalt -B /opt/basalt/build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CUDA_ARCHITECTURES=120 \
-    -DBASALT_MODELS=qwen4exp \
-    && cmake --build /src/build --target basalt -j "$(nproc)"
+    -DBASALT_MODELS="${BASALT_MODELS}" \
+    -DCUDAToolkit_ROOT=/usr/local/cuda \
+    -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+    && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
+       cmake --build /opt/basalt/build --target basalt python_env -j "$(nproc)"
 
-FROM nvidia/cuda:13.0.2-devel-ubuntu24.04
-
-WORKDIR /app
+FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip \
+    ca-certificates libavcodec60 libavformat60 libavutil58 libswscale7 python3 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt /app/requirements.txt
-RUN pip3 install --no-cache-dir --break-system-packages -r /app/requirements.txt
+WORKDIR /opt/basalt
 
-COPY --from=builder /src/bin/basalt /app/bin/basalt
-COPY serve /app/serve
-COPY tools /app/tools
-COPY data /app/data
+COPY --from=builder /opt/basalt/.venv          /opt/basalt/.venv
+COPY --from=builder /opt/basalt/bin            /opt/basalt/bin
+COPY --from=builder /opt/basalt/serve          /opt/basalt/serve
+COPY --from=builder /opt/basalt/tools          /opt/basalt/tools
+COPY --from=builder /opt/basalt/data           /opt/basalt/data
+COPY --from=builder /opt/basalt/pyproject.toml /opt/basalt/uv.lock /opt/basalt/
+COPY --from=builder /opt/basalt/LICENSE /opt/basalt/THIRD_PARTY_LICENSES /opt/basalt/
 
-ENV PYTHONPATH=/app \
-    PYTHONUNBUFFERED=1 \
-    BASALT_BATCH_MTP_PAR=1 \
-    BASALT_SPEC_MAX_SLOTS=4
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PATH=/opt/basalt/bin:$PATH
 
 EXPOSE 8098
 
-ENTRYPOINT ["python3", "-m", "serve.server", "--engine-bin", "/app/bin/basalt", "--config", "/app/config.json"]
+ENTRYPOINT ["basalt", "serve", "--config", "/app/config.json", "--host", "0.0.0.0"]

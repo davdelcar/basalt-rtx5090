@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.rtx5090
-    image: basalt-rtx5090:v0.7.2
+    image: basalt-rtx5090:latest
     container_name: basalt-qwen4
     restart: unless-stopped
     ipc: host
@@ -12,12 +12,14 @@ services:
     ports:
       - "8098:8098"
     environment:
-      BASALT_BATCH_MTP_PAR: "1"
-      BASALT_SPEC_MAX_SLOTS: "4"
+      # Upstream DraftCost + batched DFlash 2 is enabled by default (best throughput at 1..24 agents).
       # Optional: load-time dense LoRA merge (0% runtime overhead)
       # BASALT_PI_LORA_DIR: /pi-lora
       # Optional: exact Q8_0 or MXFP4 MTP experts override (when using drafter=mtp)
       # BASALT_MTP_EXPERTS_PATH: /models/mtp_experts_mxfp4.bin
+      # Optional: hard cap on speculative drafting concurrency (leave unset to use upstream DraftCost)
+      # BASALT_SPEC_MAX_SLOTS: "4"
+      PYTHONUNBUFFERED: "1"
     volumes:
       - ./models:/models:ro
       - ./config.example.json:/app/config.json:ro
