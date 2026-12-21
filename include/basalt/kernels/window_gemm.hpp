@@ -35,6 +35,7 @@ std::size_t act_bytes(int64_t K);
 
 /// Rows 0..T-1 of x (row t at x + t * ld_x, K values) as bf16 rows in `act`.
 void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* stream);
+void pack_indexed(const float* x, const int32_t* src_rows, int64_t K, int T, void* act, void* stream);
 /// The RMS norm of rows 0..T-1 of x ([T][K], weights w, any offset folded) packed into `act`; with `xn` the normed fp32
 /// rows too (bitwise rms_norm_rows; the BF16 overload reads BF16 rows, a BF16 residual, widened).
 void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream);

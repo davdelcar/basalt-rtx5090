@@ -778,8 +778,7 @@ bool Runtime::batch_round() {
         struct Resume {
             ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
         } resume;
-        // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
-        for (const size_t i : group) slot_window_emit(act[i], wins[i]);
+        // Launch async drafter BEFORE emitting IPC token lines so CPU formatting/writes overlap with GPU drafting.
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
@@ -789,6 +788,7 @@ bool Runtime::batch_round() {
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
+        for (const size_t i : group) slot_window_emit(act[i], wins[i]);
         stats_lookups_end();
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;

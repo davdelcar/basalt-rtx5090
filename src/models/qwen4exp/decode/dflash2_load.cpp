@@ -384,8 +384,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         ln.ctx = (float*) dev((size_t) z.rows * N * 4, ok);
         ln.kb = (float*) dev((size_t) z.kv * KV * 4, ok);
         ln.vb = (float*) dev((size_t) z.kv * KV * 4, ok);
-        ln.pos3 = (int32_t*) dev((size_t) z.rows * 3 * 4, ok);
-        if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * z.rows * 3 * 4, cudaHostAllocDefault) != cudaSuccess)
+        ln.pos3 = (int32_t*) dev((size_t) z.rows * 4 * 4, ok);
+        if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * z.rows * 4 * 4, cudaHostAllocDefault) != cudaSuccess)
             ok = false;
     }
     act_ = lane_[0].act;

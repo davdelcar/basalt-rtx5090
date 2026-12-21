@@ -63,17 +63,32 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
 using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true, 256, 4>;
 using GateUpSmallBulk = xt::TmaCfg<kHidden, 2, 8, 1, false, kHidden, 1>;
 using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
+using GateUpPw4 = xt::TmaCfg<kHidden, 8, 16, 3, false, 256, 4>;
 constexpr int kWideGateUp = 256;
 // From kWideGateUp to kMidGateUp pairs the stages carry 512 values of k (288-byte row pieces stream faster than 144-byte
 // ones; 32 + 32 rows by 16 entries over two stages fit the shared memory), past it the wide shape.
 using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
+using GateUpMidPw4 = xt::TmaCfg<kHidden, 4, 16, 2, false, 512, 4>;
 constexpr int kMidGateUp = 1024;
 using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
 using DownBulk = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1>;
+// Discrete Blackwell (sm_120) NVFP4 down tiles: 3-stage hardware TMA bulk_g2s (evict_first) below 512 pairs and
+// 16-entry TMA tiles at >= 512 pairs (matching high-concurrency decode and prefill).
+using DownTma4S3 = xt::TmaCfg<kFf, 4, 8, 3, false, kFf, 1>;
+using DownTma4W16 = xt::TmaCfg<kFf, 4, 16, 2, false, kFf, 1>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 using Down256 = xt::TmaCfg<256, 4, 8, 2, false, 256, 1>;
 using DownWide256 = xt::TmaCfg<256, 8, 16, 2>;
 constexpr int kWideDown = 1024;
+constexpr int kWideDownTma = 512;
+
+static bool moe_tma_opt() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_MOE_TMA_OPT");
+        return e == nullptr || (e[0] != '0' && e[0] != '\0');
+    }();
+    return on;
+}
 // Integrated GPUs up to this SM count stream full-K weight slices via persistent bulk CTA copies with evict-first L2 hint.
 constexpr int kCompactSmMax = 64;
 
@@ -239,6 +254,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
+    const bool opt = moe_tma_opt();
     const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
     if (p.pairs < kWideGateUp && !small_bulk) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
@@ -246,8 +262,13 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         const int words = rows * kHidden / 2;
         launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
         if (small_bulk) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
-        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
-        else gate_up_one<GateUp>(e, p, xh, h, s);
+        else if (p.pairs <= kMidGateUp) {
+            if (opt) gate_up_one<GateUpMidPw4>(e, p, xh, h, s);
+            else gate_up_one<GateUpMid>(e, p, xh, h, s);
+        } else {
+            if (opt) gate_up_one<GateUpPw4>(e, p, xh, h, s);
+            else gate_up_one<GateUp>(e, p, xh, h, s);
+        }
     }
     check("moe gate_up_tile");
 }
@@ -283,9 +304,13 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         return;
     }
     const cudaStream_t s = (cudaStream_t) stream;
+    const bool opt = moe_tma_opt() && !compact_sm();
     if (e.ff == 256) {
         if (p.pairs < kWideDown) down_one<256, Down256>(e, p, h, y, s);
         else down_one<256, DownWide256>(e, p, h, y, s);
+    } else if (opt) {
+        if (p.pairs < kWideDownTma) down_one<kFf, DownTma4S3>(e, p, h, y, s);
+        else down_one<kFf, DownTma4W16>(e, p, h, y, s);
     } else {
         if (p.pairs < kWideDown) {
             if (compact_sm()) down_one<kFf, DownBulk>(e, p, h, y, s);

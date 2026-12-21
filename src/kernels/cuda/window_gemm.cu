@@ -84,6 +84,35 @@ __global__ void __launch_bounds__(256) pack_vec4_kernel(const float4* __restrict
     out[i] = r;
 }
 
+__global__ void __launch_bounds__(256) pack_indexed_vec4_kernel(const float4* __restrict__ x,
+                                                                const int32_t* __restrict__ src_rows, int64_t k4,
+                                                                int64_t n4, uint2* __restrict__ out) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const int64_t t = i / k4, c4 = i - t * k4;
+    const int64_t sr = (int64_t) src_rows[t];
+    const float4 v = x[sr * k4 + c4];
+    const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+    uint2 r;
+    r.x = *reinterpret_cast<const unsigned*>(&a);
+    r.y = *reinterpret_cast<const unsigned*>(&b);
+    out[i] = r;
+}
+
+__global__ void __launch_bounds__(256) pack_indexed_kernel(const float* __restrict__ x,
+                                                           const int32_t* __restrict__ src_rows, int64_t K,
+                                                           int64_t n, uint16_t* __restrict__ out) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t t = i / K, c = i - t * K;
+    out[i] = bf16_bits(x[(int64_t) src_rows[t] * K + c]);
+}
+
 __device__ __forceinline__ float widen(float v) { return v; }
 __device__ __forceinline__ float widen(uint16_t v) { return __bfloat162float(__ushort_as_bfloat16(v)); }
 
@@ -414,6 +443,20 @@ void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* strea
                    (uint16_t*) act);
     }
     check("window gemm: pack");
+}
+
+void pack_indexed(const float* x, const int32_t* src_rows, int64_t K, int T, void* act, void* stream) {
+    if (T <= 0) return;
+    const int64_t n = (int64_t) T * K;
+    if ((K & 3) == 0 && (((uintptr_t) x | (uintptr_t) act) & 15) == 0) {
+        const int64_t k4 = K >> 2, n4 = n >> 2;
+        launch_pdl(pack_indexed_vec4_kernel, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
+                   reinterpret_cast<const float4*>(x), src_rows, k4, n4, reinterpret_cast<uint2*>(act));
+    } else {
+        launch_pdl(pack_indexed_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x,
+                   src_rows, K, n, (uint16_t*) act);
+    }
+    check("window gemm: pack_indexed");
 }
 
 void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {
